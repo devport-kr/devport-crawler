@@ -2,7 +2,6 @@
 
 from typing import List
 from datetime import datetime
-import asyncio
 import logging
 import httpx
 from app.crawlers.base import BaseCrawler, RawArticle
@@ -27,41 +26,33 @@ class DevToCrawler(BaseCrawler):
         self.log_start()
         articles = []
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await self._retryable_http_request(
-                    "GET",
-                    self.BASE_URL,
-                    client=client,
-                    params={"per_page": 50, "top": 7},
-                    headers={"User-Agent": self.user_agent},
-                )
-                data = response.json()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await self._retryable_http_request(
+                "GET",
+                self.BASE_URL,
+                client=client,
+                params={"per_page": 50, "top": 7},
+                headers={"User-Agent": self.user_agent},
+            )
+            data = response.json()
 
-                # Filter on listing metadata first so the per-article detail
-                # request is only made for articles we would actually keep.
-                candidates = []
-                for item in data:
-                    try:
-                        article = self._parse_listing(item)
-                        if not self.should_skip(article):
-                            candidates.append(article)
-                    except Exception as e:
-                        self.logger.warning(f"Failed to parse article: {e}")
+            # Filter on listing metadata first so the per-article detail
+            # request is only made for articles we would actually keep.
+            candidates = []
+            for item in data:
+                try:
+                    article = self._parse_listing(item)
+                    if not self.should_skip(article):
+                        candidates.append(article)
+                except Exception as e:
+                    self.logger.warning(f"Failed to parse article: {e}")
 
-                for article in self.drop_known(candidates):
-                    article_id = article.raw_data.get("id")
-                    body = await self._fetch_full_body(client, article_id) if article_id else ""
-                    # Fall back to the listing description if the detail fetch failed
-                    article.content = body or article.raw_data.get("description", "")
-                    articles.append(article)
-
-                await asyncio.sleep(self.delay)
-
-        except httpx.HTTPError as e:
-            self.log_error(e)
-        except Exception as e:
-            self.log_error(e)
+            for article in self.drop_known(candidates):
+                article_id = article.raw_data.get("id")
+                body = await self._fetch_full_body(client, article_id) if article_id else ""
+                # Fall back to the listing description if the detail fetch failed
+                article.content = body or article.raw_data.get("description", "")
+                articles.append(article)
 
         self.log_end(len(articles))
         return articles

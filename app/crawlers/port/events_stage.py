@@ -6,26 +6,28 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Optional
+from urllib.parse import quote
 
 from dateutil import parser as date_parser
 
-from app.crawlers.port.client import sanitize_log_extra, sanitize_for_log
-from app.crawlers.port.contracts import FetchResult, FetchState
+from app.crawlers.port.client import sanitize_for_log
 from app.models.project import Project
 from app.models.project_event import ProjectEvent
 
 logger = logging.getLogger(__name__)
 
-# Simple keyword-based type labels (English, no LLM)
-_KEYWORD_TYPES: list[tuple[str, list[str]]] = [
-    ("security", ["security", "cve", "vulnerability", "exploit", "auth", "injection"]),
-    ("breaking", ["breaking", "incompatible", "removed", "deprecated", "migration"]),
-    ("feature", ["feat", "feature", "add", "new", "introduce", "support"]),
-    ("fix", ["fix", "bug", "patch", "correct", "resolve", "issue", "error"]),
-    ("perf", ["perf", "performance", "speed", "optim", "faster", "latency"]),
+# Simple keyword-based type labels (English, no LLM). Matched on word boundaries:
+# plain substrings tagged "author" as security and "address" as a feature.
+_KEYWORD_TYPES: list[tuple[str, re.Pattern[str]]] = [
+    ("security", re.compile(r"\b(security|cve-\d+|vulnerabilit(y|ies)|exploit\w*|injection|auth\w* bypass)\b")),
+    ("breaking", re.compile(r"\b(breaking|incompatible|removed|deprecat\w+|migration)\b")),
+    ("feature", re.compile(r"\b(feat|features?|add(s|ed|ing)?|new|introduc\w+|support(s|ed|ing)?)\b")),
+    ("fix", re.compile(r"\b(fix(es|ed|ing)?|bug(s|fix|fixes)?|hotfix|patch(es|ed)?|correct(s|ed)?|resolv(e|es|ed))\b")),
+    ("perf", re.compile(r"\b(perf|performance|speed\w*|optimi[sz]\w+|faster|latency)\b")),
 ]
+_BULLET_RE = re.compile(r"^\s*[-*+]\s+(\S.*?)\s*$", re.M)
 
 
 @dataclass(slots=True)
@@ -77,17 +79,16 @@ class EventsStage:
 
         tags = await self._github_client.list_tags(owner, repo)
         if tags.is_ok and tags.data:
-            rows = self._normalize_tag_rows(project.id, tags.data)
+            rows, last_release = await self._new_tag_rows(db, project, owner, repo, tags.data)
             self._upsert_events(db, project.id, rows)
-            last_release = max((r.released_at for r in rows), default=None)
             return EventIngestionResult("tags", len(rows), False, failure_reasons, last_release)
         if tags.is_failed:
             failure_reasons.append(sanitize_for_log(f"tags: {tags.error or 'unknown'}", key="error"))
 
-        logger.warning(
-            "Skipping project event update because all sources failed",
-            extra=sanitize_log_extra(project=project.full_name, reasons=failure_reasons, stage="events"),
-        )
+        if failure_reasons:
+            logger.warning(
+                "No events for %s, sources failed: %s", project.full_name, "; ".join(failure_reasons)
+            )
         return EventIngestionResult(None, 0, True, failure_reasons, None)
 
     @staticmethod
@@ -106,16 +107,38 @@ class EventsStage:
             rows.append(self._build_row(project_id, version, title, released_at, body, source_url))
         return rows
 
-    def _normalize_tag_rows(self, project_id: int, tags: list[dict[str, Any]]) -> list[EventRow]:
+    async def _new_tag_rows(
+        self, db: Any, project: Project, owner: str, repo: str, tags: list[dict[str, Any]]
+    ) -> tuple[list[EventRow], Optional[date]]:
+        """Rows for tags not stored yet, plus the latest release date across all listed tags.
+
+        The tags API has no dates, so each new tag costs one commit lookup.
+        Stamping tags with today's date instead gave every tag a new
+        external_id, and therefore a duplicate row, on every daily run.
+        """
+        stored: dict[str, date] = dict(
+            db.query(ProjectEvent.version, ProjectEvent.released_at)
+            .filter(ProjectEvent.project_id == project.id)
+            .all()
+        )
         rows: list[EventRow] = []
+        dates: list[date] = []
         for tag in tags:
             version = str(tag.get("name") or "unknown")
-            commit = tag.get("commit") if isinstance(tag.get("commit"), dict) else {}
-            sha = str(commit.get("sha") or "")
-            source_url = commit.get("url") if isinstance(commit.get("url"), str) else None
-            released_at = date.today()
-            rows.append(self._build_row(project_id, version, version, released_at, sha, source_url))
-        return rows
+            if version[:50] in stored:
+                dates.append(stored[version[:50]])
+                continue
+            sha = str((tag.get("commit") or {}).get("sha") or "")
+            commit = await self._github_client.get_commit(owner, repo, sha) if sha else None
+            committer = ((commit.data or {}).get("commit") or {}).get("committer") if commit else None
+            if not committer or not committer.get("date"):
+                logger.warning("No commit date for %s tag %s; retrying next run", project.full_name, version)
+                continue
+            released_at = self._parse_date(committer["date"])
+            dates.append(released_at)
+            source_url = f"https://github.com/{owner}/{repo}/releases/tag/{quote(version)}"
+            rows.append(self._build_row(project.id, version, version, released_at, "", source_url))
+        return rows, max(dates, default=None)
 
     def _build_row(
         self,
@@ -131,11 +154,7 @@ class EventsStage:
         is_breaking = "breaking" in event_types
         impact_score = self._compute_impact(event_types)
         summary = self._build_summary(version, event_types)
-        bullets = [
-            line.strip("- ").strip()
-            for line in raw_notes.splitlines()
-            if line.strip().startswith("-")
-        ][:5]
+        bullets = _BULLET_RE.findall(raw_notes)[:5]
         digest = hashlib.sha1(f"{project_id}:{version}:{released_at.isoformat()}".encode()).hexdigest()[:16]
         return EventRow(
             external_id=f"evt-{project_id}-{digest}",
@@ -155,8 +174,8 @@ class EventsStage:
     def _classify(title: str, body: str) -> list[str]:
         text = f"{title} {body}".lower()
         found: list[str] = []
-        for label, keywords in _KEYWORD_TYPES:
-            if any(kw in text for kw in keywords):
+        for label, pattern in _KEYWORD_TYPES:
+            if pattern.search(text):
                 found.append(label)
         return found or ["misc"]
 

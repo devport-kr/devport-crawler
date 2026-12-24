@@ -5,34 +5,26 @@ devport.kr 크롤링 서비스
 ## 기술 스택
 
 - **Python 3.11+**
-- **FastAPI** - API 프레임워크
+- **AWS Lambda + EventBridge** - 매일 스케줄 실행
 - **OpenAI gpt-6-luna** - 한국어 번역, 분류, 콘텐츠 검증 (`LLM_MODEL`로 교체 가능)
 - **trafilatura / readability / markdownify** - 본문 추출 (HTML → Markdown)
 - **SQLAlchemy** - ORM
 - **PostgreSQL** - 데이터베이스
 - **Playwright** - JS 렌더링이 필요한 페이지에만 쓰는 폴백
 
-## 현재 상태
-
-🚧 **테스트 진행 중**
-
-- ✅ Dev.to 크롤러 - 테스트 완료
-- 🚧 Medium, GitHub 크롤러 - 테스트 대기 중
-
 ## 주요 기능
 
 ### 데이터 소스
 
 1. **개발 블로그**
-   - Dev.to 인기 게시글 (최근 7일, 반응 4개 이상) — 전체 본문 fetch
-   - Medium 프로그래밍 태그 — RSS 콘텐츠
+   - Dev.to 인기 게시글 (최근 7일, 반응 `MIN_REACTIONS_DEVTO`개 이상) — 전체 본문 fetch
 
 2. **개발자 커뮤니티**
    - Hacker News 인기 스토리 (원문 기사 본문 fetch)
 
 3. **GitHub**
-   - 트렌딩 저장소 (별 50개 이상)
-   - 최근 생성/업데이트된 인기 프로젝트
+   - 주간 트렌딩 저장소 (별 50개 이상) — `git_repos`를 트렌딩 목록과 동기화
+   - 추적 중인 프로젝트의 릴리스/태그와 일별 지표 (`port_sync`)
 
 ### 처리 파이프라인
 
@@ -64,23 +56,26 @@ devport.kr 크롤링 서비스
 pip install -r requirements.txt
 
 # 환경 변수 설정
-cp .env.example .env
-# .env 파일에서 OPENAI_API_KEY 설정 필요
+# .env 파일을 만들고 아래 "환경 변수" 항목을 채웁니다 (OPENAI_API_KEY 필수)
 
-# 서버 실행
-uvicorn app.main:app --reload
-
-# 크롤링 테스트
-curl -X POST http://localhost:8000/api/crawl/devto
+# 크롤러 실행 (소스 이름 하나를 인자로)
+python -m app.handler devto
 ```
 
-## API 엔드포인트
+## 실행 소스
 
-- `POST /api/crawl/devto` - Dev.to 크롤링
-- `POST /api/crawl/medium` - Medium 크롤링
-- `POST /api/crawl/github` - GitHub 크롤링
-- `GET /api/health` - 헬스 체크
-- `GET /api/stats` - 통계 조회
+Lambda 이벤트 `{"source": "<소스>"}` 또는 `python -m app.handler <소스>`로 실행합니다.
+
+| 소스 | 설명 |
+| --- | --- |
+| `devto` | Dev.to |
+| `hackernews` | Hacker News |
+| `all_blogs` | Dev.to + Hacker News |
+| `github` | GitHub 트렌딩 |
+| `port_sync` | 프로젝트 릴리스/지표 (`stages`, `project_ids` 선택) |
+| `refresh_scores` | 기사 점수 재계산 (`days` 선택) |
+
+작업이 실패하면(소스 접속 불가, LLM 크레딧 소진 등) `statusCode: 500`과 `error`를 반환하고 ERROR 로그를 남깁니다.
 
 ## 환경 변수
 

@@ -117,9 +117,6 @@ class HackerNewsCrawler(BaseCrawler):
                 )
                 return articles
 
-        except Exception as e:
-            logger.error(f"Error crawling Hacker News: {e}", exc_info=True)
-            return []
         finally:
             await self.close_browser()
 
@@ -157,7 +154,7 @@ class HackerNewsCrawler(BaseCrawler):
             title_en=story.get("title", ""),
             url=original_url or discussion_url,
             source=source,
-            published_at=datetime.fromtimestamp(story.get("time", 0)),
+            published_at=datetime.utcfromtimestamp(story.get("time", 0)),
             external_id=str(story_id),
             content=content,
             upvotes=story.get("score", 0),

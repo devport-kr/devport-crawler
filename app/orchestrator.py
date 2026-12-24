@@ -1,19 +1,17 @@
 """Orchestrator to coordinate crawler execution and data processing"""
 
 from collections import Counter
-from typing import List, Dict, Any
-from datetime import datetime
+from dataclasses import dataclass
+from typing import List, Dict, Any, Optional
+from datetime import datetime, timedelta
 import asyncio
 import logging
 import uuid
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.crawlers.devto import DevToCrawler
-# from app.crawlers.medium import MediumCrawler  # Disabled: ~70% of articles are RSS excerpts, not full content
 from app.crawlers.hackernews import HackerNewsCrawler
 from app.crawlers.github import GitHubCrawler
-from app.crawlers.llm_rankings import LLMRankingsCrawler
-from app.crawlers.llm_media_rankings import LLMMediaRankingsCrawler
 from app.crawlers.base import BaseCrawler, RawArticle
 from app.crawlers.content import assess_content
 from app.services.summarizer import SummarizerService, SummaryResult
@@ -27,6 +25,24 @@ from app.config.database import SessionLocal
 from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class PipelineResult:
+    """What the processing pipeline stored, and why it fell short if it did."""
+
+    saved: int = 0
+    error: Optional[str] = None
+
+
+def _summary_error(results: List[SummaryResult]) -> Optional[str]:
+    """Run-level error when the LLM step is broken, as opposed to a few bad items."""
+    fatal = next((r for r in results if r.fatal), None)
+    if fatal:
+        return f"LLM unavailable: {fatal.reason}"
+    if results and all(r.status == "failed" for r in results):
+        return f"All {len(results)} summaries failed (e.g. {results[0].reason})"
+    return None
 
 
 class CrawlerOrchestrator:
@@ -56,47 +72,18 @@ class CrawlerOrchestrator:
             "errors": []
         }
 
-        sources = [
-            ("devto", DevToCrawler(known_url_filter=self._known_article_urls)),
-            # ("medium", MediumCrawler()),  # Disabled: ~70% of articles are RSS excerpts, not full content
-            ("hackernews", HackerNewsCrawler(known_url_filter=self._known_article_urls))
-        ]
-
-        async def run_source(source_name: str, crawler) -> tuple:
-            try:
-                logger.info(f"Running {source_name} crawler...")
-                articles = await crawler.crawl()
-                saved = await self._process_and_save_articles(articles)
-                return source_name, {
-                    "crawled": len(articles),
-                    "saved": saved,
-                    "success": True,
-                }
-            except Exception as e:
-                logger.error(f"Error crawling {source_name}: {e}", exc_info=True)
-                return source_name, {
-                    "crawled": 0,
-                    "saved": 0,
-                    "success": False,
-                    "error": str(e),
-                }
-
-        results = await asyncio.gather(
-            *[run_source(name, crawler) for name, crawler in sources],
-            return_exceptions=True,
+        source_stats = await asyncio.gather(
+            self.run_devto_crawler(),
+            self.run_hackernews_crawler(),
         )
+        for result in source_stats:
+            stats["sources"][result["source"]] = result
+            stats["total_crawled"] += result["crawled"]
+            stats["total_saved"] += result["saved"]
+            if not result["success"]:
+                stats["errors"].append(f"{result['source']}: {result.get('error', 'unknown')}")
 
-        for result in results:
-            if isinstance(result, Exception):
-                stats["errors"].append(str(result))
-                continue
-            source_name, source_stats = result
-            stats["sources"][source_name] = source_stats
-            stats["total_crawled"] += source_stats["crawled"]
-            stats["total_saved"] += source_stats["saved"]
-            if not source_stats["success"]:
-                stats["errors"].append(f"{source_name}: {source_stats.get('error', 'unknown')}")
-
+        stats["success"] = not stats["errors"]
         stats["completed_at"] = datetime.utcnow().isoformat()
         logger.info(f"All crawlers completed. Total saved: {stats['total_saved']}")
 
@@ -122,15 +109,16 @@ class CrawlerOrchestrator:
         try:
             crawler = GitHubCrawler()
             repos = await crawler.crawl()
-            saved = await self._process_and_save_repositories(repos)
-
             stats["crawled"] = len(repos)
-            stats["saved"] = saved
-            stats["success"] = True
+            result = await self._process_and_save_repositories(repos)
+            stats["saved"] = result.saved
+            if result.error:
+                stats["error"] = result.error
+            stats["success"] = result.error is None
 
             # Notify Spring API to invalidate GIT_REPO caches after the
-            # snapshot has been committed. Only dispatched on success so a
-            # failed crawl doesn't evict caches pointing at good data.
+            # snapshot has been committed. Exceptions skip this, so a failed
+            # crawl doesn't evict caches pointing at good data.
             webhook_result = await dispatch_completion_webhook(
                 scope="GIT_REPO",
                 job_id=f"github-{stats['started_at']}",
@@ -148,234 +136,49 @@ class CrawlerOrchestrator:
 
         return stats
 
-    async def run_llm_crawler(self) -> Dict[str, Any]:
-        """
-        Run LLM rankings crawler using Artificial Analysis API
-
-        Fetches LLM model data including pricing, performance, and 18 benchmark scores.
-        Also fetches model creators (providers/organizations).
-        Upserts data into model_creators and llm_models tables (UPDATE existing, INSERT new).
-
-        Returns:
-            Dictionary with crawling statistics
-        """
-        logger.info("Starting LLM rankings crawler...")
-
-        stats = {
-            "started_at": datetime.utcnow().isoformat(),
-            "source": "llm_rankings",
-            "creators_crawled": 0,
-            "models_crawled": 0,
-            "creators_saved": 0,
-            "models_saved": 0,
-            "success": False
-        }
-
-        db = SessionLocal()
-
-        try:
-            # Create crawler with database session
-            crawler = LLMRankingsCrawler(db=db)
-
-            # Fetch creators and models from Artificial Analysis API
-            data = await crawler.crawl()
-            creators = data.get("creators", [])
-            models = data.get("models", [])
-
-            logger.info(f"Fetched {len(creators)} creators and {len(models)} models from API")
-
-            # Save creators and models to database (upsert)
-            save_result = await crawler.save_data(data)
-
-            stats["creators_crawled"] = len(creators)
-            stats["models_crawled"] = len(models)
-            stats["creators_saved"] = save_result.get("creators", 0)
-            stats["models_saved"] = save_result.get("models", 0)
-            stats["success"] = True
-
-            logger.info(
-                f"LLM crawler completed: {stats['creators_saved']}/{len(creators)} creators saved, "
-                f"{stats['models_saved']}/{len(models)} models saved"
-            )
-
-        except Exception as e:
-            logger.error(f"Error crawling LLM rankings: {e}", exc_info=True)
-            stats["error"] = str(e)
-        finally:
-            db.close()
-
-        stats["completed_at"] = datetime.utcnow().isoformat()
-
-        return stats
-
-    async def run_llm_media_crawler(self) -> Dict[str, Any]:
-        """
-        Run LLM media rankings crawler using Artificial Analysis API
-
-        Fetches media model data for:
-        - text-to-image
-        - image-editing
-        - text-to-speech
-        - text-to-video
-        - image-to-video
-
-        Upserts model creators and media models with categories where available.
-        """
-        logger.info("Starting LLM media rankings crawler...")
-
-        stats = {
-            "started_at": datetime.utcnow().isoformat(),
-            "source": "llm_media_rankings",
-            "creators_crawled": 0,
-            "creators_saved": 0,
-            "media": {},
-            "success": False,
-        }
-
-        db = SessionLocal()
-
-        try:
-            crawler = LLMMediaRankingsCrawler(db=db)
-            data = await crawler.crawl()
-            creators = data.get("creators", [])
-            media = data.get("media", {})
-
-            stats["creators_crawled"] = len(creators)
-            stats["media"] = {k: {"crawled": len(v)} for k, v in media.items()}
-
-            save_result = await crawler.save_data(data)
-            stats["creators_saved"] = save_result.get("creators", {}).get("saved", 0)
-
-            for media_type, result in save_result.items():
-                if media_type == "creators":
-                    continue
-                stats["media"].setdefault(media_type, {})
-                stats["media"][media_type].update({
-                    "saved": result.get("saved", 0),
-                    "categories_saved": result.get("categories_saved", 0),
-                })
-
-            stats["success"] = True
-
-            logger.info(
-                "LLM media crawler completed: %s creators saved, media types: %s",
-                stats["creators_saved"],
-                ", ".join(stats["media"].keys()),
-            )
-
-        except Exception as e:
-            logger.error(f"Error crawling LLM media rankings: {e}", exc_info=True)
-            stats["error"] = str(e)
-        finally:
-            db.close()
-
-        stats["completed_at"] = datetime.utcnow().isoformat()
-        return stats
-
     async def run_devto_crawler(self) -> Dict[str, Any]:
-        """
-        Run Dev.to crawler
-
-        Returns:
-            Dictionary with crawling statistics
-        """
-        logger.info("Starting Dev.to crawler...")
-
-        stats = {
-            "started_at": datetime.utcnow().isoformat(),
-            "source": "devto",
-            "crawled": 0,
-            "saved": 0,
-            "success": False
-        }
-
-        try:
-            crawler = DevToCrawler(known_url_filter=self._known_article_urls)
-            articles = await crawler.crawl()
-            saved = await self._process_and_save_articles(articles)
-
-            stats["crawled"] = len(articles)
-            stats["saved"] = saved
-            stats["success"] = True
-
-        except Exception as e:
-            logger.error(f"Error crawling Dev.to: {e}", exc_info=True)
-            stats["error"] = str(e)
-
-        stats["completed_at"] = datetime.utcnow().isoformat()
-        logger.info(f"Dev.to crawler completed. Saved: {stats['saved']}")
-
-        return stats
-
-    # async def run_medium_crawler(self) -> Dict[str, Any]:
-    #     """
-    #     Run Medium crawler
-    #     Disabled: ~70% of articles are RSS excerpts ("Continue reading on..."), not full content.
-    #     """
-    #     logger.info("Starting Medium crawler...")
-    #
-    #     stats = {
-    #         "started_at": datetime.utcnow().isoformat(),
-    #         "source": "medium",
-    #         "crawled": 0,
-    #         "saved": 0,
-    #         "success": False
-    #     }
-    #
-    #     try:
-    #         crawler = MediumCrawler()
-    #         articles = await crawler.crawl()
-    #         saved = await self._process_and_save_articles(articles)
-    #
-    #         stats["crawled"] = len(articles)
-    #         stats["saved"] = saved
-    #         stats["success"] = True
-    #
-    #     except Exception as e:
-    #         logger.error(f"Error crawling Medium: {e}", exc_info=True)
-    #         stats["error"] = str(e)
-    #
-    #     stats["completed_at"] = datetime.utcnow().isoformat()
-    #     logger.info(f"Medium crawler completed. Saved: {stats['saved']}")
-    #
-    #     return stats
+        """Run the Dev.to crawler and return its statistics."""
+        return await self._run_article_source(
+            "devto", DevToCrawler(known_url_filter=self._known_article_urls)
+        )
 
     async def run_hackernews_crawler(self) -> Dict[str, Any]:
-        """
-        Run Hacker News crawler
+        """Run the Hacker News crawler and return its statistics."""
+        return await self._run_article_source(
+            "hackernews", HackerNewsCrawler(known_url_filter=self._known_article_urls)
+        )
 
-        Returns:
-            Dictionary with crawling statistics
-        """
-        logger.info("Starting Hacker News crawler...")
+    async def _run_article_source(self, source: str, crawler: BaseCrawler) -> Dict[str, Any]:
+        """Crawl one article source, process it, and report statistics. Never raises."""
+        logger.info(f"Starting {source} crawler...")
 
         stats = {
             "started_at": datetime.utcnow().isoformat(),
-            "source": "hackernews",
+            "source": source,
             "crawled": 0,
             "saved": 0,
             "success": False
         }
 
         try:
-            crawler = HackerNewsCrawler(known_url_filter=self._known_article_urls)
             articles = await crawler.crawl()
-            saved = await self._process_and_save_articles(articles)
-
             stats["crawled"] = len(articles)
-            stats["saved"] = saved
-            stats["success"] = True
+            result = await self._process_and_save_articles(articles)
+            stats["saved"] = result.saved
+            if result.error:
+                stats["error"] = result.error
+            stats["success"] = result.error is None
 
         except Exception as e:
-            logger.error(f"Error crawling Hacker News: {e}", exc_info=True)
+            logger.error(f"Error crawling {source}: {e}", exc_info=True)
             stats["error"] = str(e)
 
         stats["completed_at"] = datetime.utcnow().isoformat()
-        logger.info(f"Hacker News crawler completed. Saved: {stats['saved']}")
+        logger.info(f"{source} crawler completed. Saved: {stats['saved']}")
 
         return stats
 
-    async def _process_and_save_articles(self, articles: List[RawArticle]) -> int:
+    async def _process_and_save_articles(self, articles: List[RawArticle]) -> PipelineResult:
         """
         Process raw articles through the pipeline and save to database
 
@@ -391,11 +194,11 @@ class CrawlerOrchestrator:
             articles: List of RawArticles to process
 
         Returns:
-            Number of articles saved
+            Number of articles saved, plus a run-level error if the LLM was unavailable
         """
         if not articles:
             logger.info("No articles to process")
-            return 0
+            return PipelineResult()
 
         logger.info(f"Processing {len(articles)} articles...")
 
@@ -403,11 +206,11 @@ class CrawlerOrchestrator:
         try:
             # Step 1: Deduplicate
             deduplicator = DeduplicatorService(db)
-            unique_articles = deduplicator.filter_duplicates(articles, check_db=True)
+            unique_articles = deduplicator.filter_duplicates(articles)
             logger.info(f"After deduplication: {len(unique_articles)} unique articles")
 
             if not unique_articles:
-                return 0
+                return PipelineResult()
 
             # Step 2: Content gate. Translating an empty or junk body is how the
             # LLM ended up inventing articles, so these never reach it.
@@ -426,26 +229,22 @@ class CrawlerOrchestrator:
                 f"rejected={dict(gate_rejects)}"
             )
             if not articles_to_summarize:
-                return 0
+                return PipelineResult()
 
             # Steps 3–4: summarize concurrently, save each result immediately
             saved_count = 0
-            outcomes: Counter = Counter()
+            results: List[SummaryResult] = []
             async for article, result in self.summarizer.iter_summaries(articles_to_summarize):
-                outcomes[result.status] += 1
+                results.append(result)
                 if result.status != "ok":
                     logger.info(f"Not saved ({result.status}: {result.reason}): {article.url}")
                     continue
                 if self._save_article(db, article, result):
                     saved_count += 1
 
+            outcomes = Counter(r.status for r in results)
             logger.info(f"Summaries: {dict(outcomes)}. Saved {saved_count} articles to database")
-            return saved_count
-
-        except Exception as e:
-            logger.error(f"Error processing articles: {e}", exc_info=True)
-            db.rollback()
-            return 0
+            return PipelineResult(saved_count, _summary_error(results))
 
         finally:
             db.close()
@@ -507,46 +306,23 @@ class CrawlerOrchestrator:
         finally:
             db.close()
 
-    async def _send_short_content_webhook(self, articles: list) -> None:
-        """Send short/empty-content articles to Discord for manual admin review."""
-        source_groups: dict[str, list[dict]] = {}
-        for article in articles:
-            raw = article.raw_data
-            if raw.get("hn_id"):
-                source_name = "HackerNews"
-                discussion_url = raw.get("hn_discussion_url")
-            else:
-                source_name = article.source.capitalize()
-                discussion_url = None
-
-            entry = {
-                "title": article.title_en,
-                "url": article.url,
-                "discussion_url": discussion_url,
-                "upvotes": article.upvotes,
-                "comments": article.comments,
-            }
-            source_groups.setdefault(source_name, []).append(entry)
-
-        for source_name, entries in source_groups.items():
-            await BaseCrawler.send_discord_webhook(source_name, entries)
-
-    async def _process_and_save_repositories(self, repos: List[RawArticle]) -> int:
+    async def _process_and_save_repositories(self, repos: List[RawArticle]) -> PipelineResult:
         """
         Mirror github.com/trending into the git_repos table.
 
         Snapshot semantics: after this call, git_repos equals the set of
         repos returned by the scrape. New URLs are summarized+inserted,
         existing URLs have metrics refreshed, and rows no longer on
-        trending are removed.
+        trending are removed. The removal is skipped when most of the new repos
+        could not be summarized (LLM outage), which would otherwise drain the
+        table a little more on every run.
 
         Returns the number of rows inserted + updated.
         """
         # Empty-crawl guard: do NOT wipe the table if the scraper returned
         # nothing (HTML change, network failure, GitHub block).
         if not repos:
-            logger.info("No repositories crawled — skipping DB update to preserve existing snapshot")
-            return 0
+            return PipelineResult(error="No repositories parsed from GitHub trending; kept existing snapshot")
 
         # Intra-batch dedup by URL, keep first occurrence
         crawled_by_url: Dict[str, RawArticle] = {}
@@ -627,9 +403,15 @@ class CrawlerOrchestrator:
                 updated += 1
 
             # Remove rows that are no longer on trending
-            deleted = db.query(GitRepo).filter(
-                ~GitRepo.url.in_(crawled_urls)
-            ).delete(synchronize_session=False)
+            deleted = 0
+            if failed_summary > inserted + updated:
+                logger.warning(
+                    f"{failed_summary} new repositories have no summary; keeping rows no longer on trending"
+                )
+            else:
+                deleted = db.query(GitRepo).filter(
+                    ~GitRepo.url.in_(crawled_urls)
+                ).delete(synchronize_session=False)
 
             db.commit()
             logger.info(
@@ -637,58 +419,22 @@ class CrawlerOrchestrator:
                 f"deleted={deleted}, skipped_failed_summary={failed_summary}, "
                 f"skipped_non_technical={non_technical}"
             )
-            return inserted + updated
+            return PipelineResult(inserted + updated, _summary_error(list(results.values())))
 
-        except Exception as e:
-            logger.error(f"Error processing repositories: {e}", exc_info=True)
+        except Exception:
             db.rollback()
-            return 0
+            raise
 
         finally:
             db.close()
-
-    async def run_deduplication(self) -> Dict[str, Any]:
-        """
-        Run deduplication on existing database articles
-
-        Returns:
-            Dictionary with deduplication statistics
-        """
-        logger.info("Starting deduplication...")
-
-        stats = {
-            "started_at": datetime.utcnow().isoformat(),
-            "removed": 0,
-            "success": False
-        }
-
-        db = SessionLocal()
-        try:
-            deduplicator = DeduplicatorService(db)
-            removed_count = deduplicator.mark_existing_duplicates()
-
-            stats["removed"] = removed_count
-            stats["success"] = True
-
-        except Exception as e:
-            logger.error(f"Error during deduplication: {e}", exc_info=True)
-            stats["error"] = str(e)
-
-        finally:
-            db.close()
-
-        stats["completed_at"] = datetime.utcnow().isoformat()
-        logger.info(f"Deduplication completed. Removed: {stats['removed']}")
-
-        return stats
 
     async def refresh_scores(self, days: int = None) -> Dict[str, Any]:
         """
         Recalculate scores for articles within the scoring window
 
-        This updates scores to reflect time decay as articles age.
-        Only processes articles within the max age threshold since older
-        articles will always have score=0 anyway.
+        This updates scores to reflect time decay as articles age. Articles past
+        SCORE_MAX_AGE_DAYS are dropped to the minimum score; without that they
+        would keep the last score they had inside the window forever.
 
         Args:
             days: Number of days back to refresh scores (default: use SCORE_MAX_AGE_DAYS from settings)
@@ -696,27 +442,28 @@ class CrawlerOrchestrator:
         Returns:
             Dictionary with refresh statistics
         """
-        from app.config.settings import settings
-        from datetime import timedelta
-
         # Use SCORE_MAX_AGE_DAYS if days not specified (more efficient)
         if days is None:
-            days = getattr(settings, 'SCORE_MAX_AGE_DAYS', 14)
+            days = settings.SCORE_MAX_AGE_DAYS
 
         logger.info(f"Starting score refresh for articles from last {days} days...")
 
         stats = {
             "started_at": datetime.utcnow().isoformat(),
             "updated": 0,
-            "zeroed": 0,
+            "expired": 0,
             "success": False
         }
 
         db = SessionLocal()
         try:
             # Get articles from last N days (only articles within scoring window)
-            cutoff = datetime.utcnow() - timedelta(days=days)
-            articles = db.query(Article).filter(
+            now = datetime.utcnow()
+            cutoff = now - timedelta(days=days)
+            articles = db.query(Article).options(load_only(
+                Article.title_en, Article.url, Article.source, Article.created_at_source,
+                Article.stars, Article.upvotes, Article.comments, Article.score,
+            )).filter(
                 Article.created_at_source >= cutoff
             ).all()
 
@@ -731,28 +478,23 @@ class CrawlerOrchestrator:
                         url=article.url,
                         source=article.source,
                         published_at=article.created_at_source,
-                        tags=[],  # Not needed for scoring
-                        content="",  # Not needed for scoring
                         stars=article.stars,
                         upvotes=article.upvotes,
                         comments=article.comments,
-                        read_time=article.read_time,
-                        language=article.language
                     )
 
                     # Recalculate score with current time decay
-                    old_score = article.score
-                    new_score = self.scorer.calculate_score(raw_article)
-                    article.score = new_score
+                    article.score = self.scorer.calculate_score(raw_article)
                     stats["updated"] += 1
-
-                    # Track articles that got zeroed out
-                    if new_score == 0 and old_score > 0:
-                        stats["zeroed"] += 1
 
                 except Exception as e:
                     logger.warning(f"Failed to refresh score for article {article.id}: {e}")
                     continue
+
+            stats["expired"] = db.query(Article).filter(
+                Article.created_at_source < now - timedelta(days=settings.SCORE_MAX_AGE_DAYS),
+                Article.score > 1,
+            ).update({Article.score: 1}, synchronize_session=False)
 
             # Commit all updates
             db.commit()
@@ -769,7 +511,7 @@ class CrawlerOrchestrator:
         stats["completed_at"] = datetime.utcnow().isoformat()
         logger.info(
             f"Score refresh completed. Updated: {stats['updated']} articles, "
-            f"Zeroed out: {stats['zeroed']} articles (14+ days old)"
+            f"Expired: {stats['expired']} articles (older than {settings.SCORE_MAX_AGE_DAYS} days)"
         )
 
         return stats

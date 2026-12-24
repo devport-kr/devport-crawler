@@ -1,6 +1,6 @@
 """Score calculation service for articles"""
 
-from datetime import datetime, timedelta
+from datetime import datetime
 import math
 from app.crawlers.base import RawArticle
 from app.config.settings import settings
@@ -79,7 +79,7 @@ class ScorerService:
 
         Three-phase decay strategy:
         - Phase 1 (0-2 days): 2.0x plateau - Fresh content stays on top
-        - Phase 2 (2-14 days): Exponential decay - Gradual decline with 4-day half-life
+        - Phase 2 (2-14 days): Exponential decay - Falls to 1/e every 4 days
         - Phase 3 (14+ days): 0.0x zero out - Old content completely buried
 
         The exponential decay formula: 2.0 * e^(-(t-2)/4)
@@ -172,34 +172,3 @@ class ScorerService:
             return 1.4
         else:
             return 1.5
-
-    @staticmethod
-    def normalize_scores(articles: list[tuple[RawArticle, int]]) -> list[tuple[RawArticle, int]]:
-        """
-        Normalize scores to a 0-1000 range (optional post-processing)
-
-        Args:
-            articles: List of (article, score) tuples
-
-        Returns:
-            List of (article, normalized_score) tuples
-        """
-        if not articles:
-            return articles
-
-        scores = [score for _, score in articles]
-        max_score = max(scores)
-        min_score = min(scores)
-
-        if max_score == min_score:
-            return articles
-
-        normalized = []
-        for article, score in articles:
-            # Normalize to 0-1000 range
-            normalized_score = int(
-                ((score - min_score) / (max_score - min_score)) * 1000
-            )
-            normalized.append((article, normalized_score))
-
-        return normalized

@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # HTTP status codes that warrant a retry (transient server errors / rate limits)
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
+# A server may ask for an hour; the Lambda would die sleeping through it.
+_MAX_RETRY_AFTER_SECONDS = 30.0
+
 # Parse at most this much HTML; a few pages are tens of MB of inline data.
 _MAX_HTML_CHARS = 3_000_000
 
@@ -98,7 +101,6 @@ class BaseCrawler(ABC):
     def __init__(self, known_url_filter: Optional[Callable[[List[str]], set]] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
         self.user_agent = settings.USER_AGENT
-        self.delay = settings.CRAWL_DELAY_SECONDS
         # Returns the subset of URLs already saved, so their (slow) content
         # fetch can be skipped — dedup used to happen only after fetching.
         self.known_url_filter = known_url_filter
@@ -174,7 +176,7 @@ class BaseCrawler(ABC):
                     if "not found" in line
                 ]
                 if missing:
-                    logger.error(f"DIAG: missing libs:\n" + "\n".join(missing))
+                    logger.error("DIAG: missing libs:\n" + "\n".join(missing))
                 else:
                     logger.error("DIAG: ldd reports all libs resolved")
             except Exception as e:
@@ -219,9 +221,8 @@ class BaseCrawler(ABC):
                     "--disable-dev-shm-usage",
                     # CRITICAL for Lambda: Chromium's multi-process model breaks
                     # under Lambda's PID namespace. --single-process collapses
-                    # everything into the browser process. Combined with
-                    # PLAYWRIGHT_CONCURRENCY=1 to avoid the multi-target race
-                    # that single-process Chromium can't handle.
+                    # everything into the browser process. It cannot handle several
+                    # page targets, so all renders share one page, one at a time.
                     "--single-process",
                     "--no-zygote",
                     "--in-process-gpu",
@@ -312,6 +313,9 @@ class BaseCrawler(ABC):
 
         Returns:
             List of RawArticle objects
+
+        Raises when the source itself cannot be read, so the run is reported as
+        failed; a single unparsable item is only logged and skipped.
         """
         pass
 
@@ -336,10 +340,6 @@ class BaseCrawler(ABC):
         """Log crawl end with count"""
         self.logger.info(f"Finished {self.__class__.__name__}: {count} articles")
 
-    def log_error(self, error: Exception):
-        """Log error"""
-        self.logger.error(f"Error in {self.__class__.__name__}: {str(error)}", exc_info=True)
-
     @staticmethod
     async def _retryable_http_request(
         method: str,
@@ -355,7 +355,7 @@ class BaseCrawler(ABC):
         Make an HTTP request with exponential backoff retry on transient failures.
 
         Retries on: httpx.TransportError (includes timeouts/network errors), HTTP 429/500/502/503/504.
-        For HTTP 429: reads Retry-After header and waits before retrying.
+        For HTTP 429: also waits for Retry-After, capped at _MAX_RETRY_AFTER_SECONDS.
         Does NOT retry: HTTP 400/401/403/404/422 (permanent failures).
 
         Returns the response on success.
@@ -376,11 +376,12 @@ class BaseCrawler(ABC):
                 response = await client.request(method, url, **httpx_kwargs)
 
                 if response.status_code in _RETRYABLE_STATUS_CODES:
-                    if response.status_code == 429:
-                        retry_after = response.headers.get("retry-after") or response.headers.get("Retry-After")
+                    is_last_attempt = attempt.retry_state.attempt_number >= _max
+                    if response.status_code == 429 and not is_last_attempt:
+                        retry_after = response.headers.get("retry-after")
                         if retry_after:
                             try:
-                                wait_secs = max(float(retry_after), 0.0)
+                                wait_secs = min(max(float(retry_after), 0.0), _MAX_RETRY_AFTER_SECONDS)
                                 logger.warning(f"Rate limited (429) by {url}, waiting {wait_secs:.1f}s per Retry-After")
                                 await asyncio.sleep(wait_secs)
                             except ValueError:
@@ -388,7 +389,10 @@ class BaseCrawler(ABC):
                         else:
                             logger.warning(f"Rate limited (429) by {url}, will use exponential backoff")
                     else:
-                        logger.warning(f"HTTP {response.status_code} from {url}, will retry")
+                        logger.warning(
+                            f"HTTP {response.status_code} from {url}"
+                            + ("" if is_last_attempt else ", will retry")
+                        )
                     raise _HttpRetryableError(f"HTTP {response.status_code} for {url}")
 
                 response.raise_for_status()
@@ -603,55 +607,3 @@ class BaseCrawler(ABC):
             await page.goto("about:blank", wait_until="commit", timeout=3000)
         except Exception:
             pass
-
-    @staticmethod
-    async def send_discord_webhook(source_name: str, failed_articles: list[dict]) -> None:
-        """
-        Send failed article info to Discord webhook.
-
-        Args:
-            source_name: crawler name (e.g. "HackerNews", "Devto")
-            failed_articles: list of dicts with keys: title, url, discussion_url, upvotes, comments
-        """
-        webhook_url = settings.DISCORD_WEBHOOK_URL
-        if not webhook_url or not failed_articles:
-            return
-
-        # Build individual entry strings
-        entries = []
-        for i, art in enumerate(failed_articles, 1):
-            entry = f"\n**{i}. {art['title'][:80]}**"
-            entry += f"\n🔗 {art['url']}"
-            if art.get("discussion_url"):
-                entry += f"\n💬 {art['discussion_url']}"
-            if art.get("upvotes") is not None or art.get("comments") is not None:
-                stats = []
-                if art.get("upvotes") is not None:
-                    stats.append(f"{art['upvotes']} points")
-                if art.get("comments") is not None:
-                    stats.append(f"{art['comments']} comments")
-                entry += f"\n📊 {' | '.join(stats)}"
-            entries.append(entry)
-
-        # Split into multiple messages to stay under Discord 2000 char limit
-        header = (
-            f"🔴 **Failed Content Fetches — {source_name}**\n"
-            f"{len(failed_articles)} articles with insufficient content for summarization\n"
-        )
-        messages = []
-        current = header
-        for entry in entries:
-            if len(current) + len(entry) > 1900:
-                messages.append(current)
-                current = f"🔴 **...continued ({source_name})**\n"
-            current += entry
-        messages.append(current)
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                for msg in messages:
-                    resp = await client.post(webhook_url, json={"content": msg})
-                    resp.raise_for_status()
-                logger.info(f"Sent Discord webhook: {len(failed_articles)} failed articles from {source_name} ({len(messages)} messages)")
-        except Exception as e:
-            logger.warning(f"Failed to send Discord webhook: {e}")

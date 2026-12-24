@@ -66,8 +66,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     Supported sources:
         github, devto, hackernews,
-        all_blogs, llm_rankings, llm_media_rankings,
-        refresh_scores, port_sync
+        all_blogs, refresh_scores, port_sync
     """
     logger.info(f"Lambda invoked with event: {event}")
 
@@ -96,12 +95,6 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         elif source == "all_blogs":
             result = asyncio.run(_get_orchestrator().run_all_crawlers())
 
-        elif source == "llm_rankings":
-            result = asyncio.run(_get_orchestrator().run_llm_crawler())
-
-        elif source == "llm_media_rankings":
-            result = asyncio.run(_get_orchestrator().run_llm_media_crawler())
-
         elif source == "refresh_scores":
             days = event.get("days")
             result = asyncio.run(_get_orchestrator().refresh_scores(days=days))
@@ -117,6 +110,12 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         else:
             logger.warning(f"Unknown source: {source}")
             return {"statusCode": 400, "source": source, "error": f"Unknown source: {source}"}
+
+        # Jobs report handled failures (source down, LLM quota exhausted, ...) in
+        # their stats; surface them instead of answering 200 for a dead run.
+        if not result.get("success", False):
+            logger.error(f"Crawl failed for source={source}: {result}")
+            return {"statusCode": 500, "source": source, "result": result}
 
         logger.info(f"Crawl completed for source={source}: {result}")
         return {"statusCode": 200, "source": source, "result": result}
