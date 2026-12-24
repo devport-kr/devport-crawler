@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-from datetime import UTC, date, datetime
-import hashlib
-import hmac
-import json
+from datetime import date, datetime
 import logging
-import random
 from typing import Any, Callable, Sequence
 
-import httpx
-
 from app.config.database import SessionLocal
-from app.config.settings import settings
 from app.crawlers.port.client import GitHubPortClient, sanitize_for_log, sanitize_log_extra
 from app.crawlers.port.events_stage import EventsStage
 from app.crawlers.port.metrics_stage import MetricsStage
 from app.models.project import Project
+from app.services.webhook_dispatcher import dispatch_completion_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +54,6 @@ class PortCrawlerOrchestrator:
         stages: Sequence[str],
         project_ids: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        self._ensure_runtime_schema_compatibility()
-
         started_at = datetime.utcnow().isoformat()
         run_stats: dict[str, Any] = {
             "mode": mode,
@@ -103,10 +94,7 @@ class PortCrawlerOrchestrator:
                 if not result.get("success", False):
                     summarized_error = sanitize_for_log(result.get("error", "stage failed"))
                     run_stats["errors"].append(f"{stage_name}: {summarized_error}".strip())
-                    logger.warning(
-                        "Port stage reported failure",
-                        extra=sanitize_log_extra(stage=stage_name, error=summarized_error, stats=result.get("stats")),
-                    )
+                    logger.warning("Port stage %s reported failure: %s", stage_name, summarized_error)
             except Exception as exc:
                 sanitized_error = sanitize_for_log(str(exc), key="error")
                 logger.exception(
@@ -122,7 +110,11 @@ class PortCrawlerOrchestrator:
 
         run_stats["completed_at"] = datetime.utcnow().isoformat()
         run_stats["success"] = all(stage.get("success", False) for stage in run_stats["stages"].values())
-        webhook_result = await self._dispatch_completion_webhook(run_stats)
+        webhook_result = await dispatch_completion_webhook(
+            scope=WEBHOOK_SCOPE,
+            job_id=f"port-{mode}-{started_at}",
+            completed_at=run_stats["completed_at"],
+        )
         if webhook_result is not None:
             run_stats["webhook"] = webhook_result
         logger.info(
@@ -130,74 +122,6 @@ class PortCrawlerOrchestrator:
             extra=sanitize_log_extra(success=run_stats["success"], stage_count=len(run_stats["stages"]), errors=run_stats["errors"]),
         )
         return run_stats
-
-    def _build_completion_webhook_payload(self, run_stats: dict[str, Any]) -> dict[str, Any]:
-        """Build boundary-safe completion payload."""
-        started_at = str(run_stats.get("started_at") or datetime.now(UTC).isoformat())
-        completed_at = str(run_stats.get("completed_at") or datetime.now(UTC).isoformat())
-        mode = str(run_stats.get("mode") or "daily")
-
-        return {
-            "job_id": f"port-{mode}-{started_at}",
-            "scope": WEBHOOK_SCOPE,
-            "completed_at": completed_at,
-        }
-
-    async def _dispatch_completion_webhook(self, run_stats: dict[str, Any]) -> dict[str, Any] | None:
-        """Dispatch completion webhook with retry/backoff semantics."""
-        webhook_url = str(getattr(settings, "CRAWLER_WEBHOOK_URL", "") or "").strip()
-        webhook_secret = str(getattr(settings, "CRAWLER_WEBHOOK_SECRET", "") or "").strip()
-        if not webhook_url or not webhook_secret:
-            return None
-
-        payload = self._build_completion_webhook_payload(run_stats)
-        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        signature = hmac.new(
-            webhook_secret.encode("utf-8"),
-            payload_json.encode("utf-8"),
-            digestmod=hashlib.sha256,
-        ).hexdigest()
-        signed_payload = dict(payload)
-        signed_payload["signature"] = signature
-
-        max_retries = max(int(getattr(settings, "CRAWLER_WEBHOOK_MAX_RETRIES", 3) or 3), 1)
-        timeout_seconds = float(getattr(settings, "CRAWLER_WEBHOOK_TIMEOUT_SECONDS", 10.0) or 10.0)
-
-        last_error: str | None = None
-        for attempt in range(1, max_retries + 1):
-            try:
-                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                    response = await client.post(webhook_url, json=signed_payload)
-                if response.status_code < 400:
-                    return {
-                        "sent": True,
-                        "attempts": attempt,
-                        "status_code": response.status_code,
-                    }
-
-                last_error = f"HTTP {response.status_code}"
-            except Exception as exc:
-                last_error = str(exc)
-
-            if attempt < max_retries:
-                await asyncio.sleep(self._retry_delay_seconds(attempt))
-
-        logger.warning(
-            "Crawler completion webhook delivery failed",
-            extra=sanitize_log_extra(error=last_error, retries=max_retries),
-        )
-        return {
-            "sent": False,
-            "attempts": max_retries,
-            "error": sanitize_for_log(last_error or "unknown error"),
-        }
-
-    @staticmethod
-    def _retry_delay_seconds(attempt: int) -> float:
-        """Exponential backoff with jitter: 100ms base, 2000ms cap, +/-25%."""
-        base = min(0.1 * (2 ** max(attempt - 1, 0)), 2.0)
-        jitter = random.uniform(0.75, 1.25)
-        return base * jitter
 
     def _resolve_stage_runner(self, stage_name: str):
         mapping = {
@@ -243,8 +167,7 @@ class PortCrawlerOrchestrator:
                     stats["failed_projects"] += 1
                     stats["failure_reasons"].append({"project": project.full_name, "reasons": [str(exc)]})
                     logger.warning(
-                        "Events stage failed for project",
-                        extra=sanitize_log_extra(stage=STAGE_EVENTS, project=project.full_name, error=str(exc)),
+                        "Events stage failed for %s: %s", project.full_name, sanitize_for_log(str(exc))
                     )
 
         try:
@@ -281,10 +204,7 @@ class PortCrawlerOrchestrator:
                 response = await client.get_repo(owner, repo)
                 if response.is_failed:
                     failed += 1
-                    logger.warning(
-                        "Metrics stage repo fetch failed",
-                        extra=sanitize_log_extra(stage=STAGE_METRICS, repo=project.full_name, error=response.error),
-                    )
+                    logger.warning("Metrics fetch failed for %s: %s", project.full_name, response.error)
                     continue
 
                 data = response.data or {}
@@ -336,26 +256,3 @@ class PortCrawlerOrchestrator:
     def _split_repo(full_name: str) -> tuple[str, str]:
         owner, repo = full_name.split("/", 1)
         return owner.strip(), repo.strip()
-
-    def _ensure_runtime_schema_compatibility(self) -> None:
-        """Add required Port columns when running against older schemas."""
-
-        statements = (
-            "ALTER TABLE project_events ADD COLUMN IF NOT EXISTS event_types TEXT[]",
-            "ALTER TABLE project_events ADD COLUMN IF NOT EXISTS bullets TEXT[]",
-        )
-
-        db = self._session_factory()
-        try:
-            from sqlalchemy import text
-            for statement in statements:
-                db.execute(text(statement))
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-            logger.warning(
-                "Port runtime schema compatibility check failed",
-                extra=sanitize_log_extra(stage="schema", error=str(exc)),
-            )
-        finally:
-            db.close()

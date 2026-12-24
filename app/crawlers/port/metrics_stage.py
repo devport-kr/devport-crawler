@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Sequence
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.config.settings import settings
 from app.crawlers.port.client import sanitize_log_extra
 from app.models.project import Project
 from app.models.project_metrics_daily import ProjectMetricsDaily
@@ -69,16 +68,6 @@ class MetricsStage:
         }
 
     @staticmethod
-    def capped_backfill_days(requested_days: int) -> int:
-        """Honor full-history intent while applying practical configured cap."""
-        cap = max(int(getattr(settings, "PORT_METRICS_HISTORY_DAYS_CAP", 730)), 1)
-        return max(1, min(requested_days, cap))
-
-    def backfill_dates(self, *, end_date: date, requested_days: int) -> list[date]:
-        days = self.capped_backfill_days(requested_days)
-        return [end_date - timedelta(days=index) for index in range(days)]
-
-    @staticmethod
     def _upsert_metrics_rows(db: Any, rows: Sequence[dict[str, Any]]) -> None:
         if not rows:
             return
@@ -106,33 +95,7 @@ class MetricsStage:
             },
         )
 
-        if hasattr(db, "execute"):
-            try:
-                db.execute(statement)
-                return
-            except Exception:
-                # Non-PostgreSQL sessions/tests fall through to portable upsert.
-                pass
-
-        for row in rows:
-            existing = db.query(ProjectMetricsDaily).filter_by(project_id=row["project_id"], date=row["date"]).first()
-            if existing is None:
-                db.add(
-                    ProjectMetricsDaily(
-                        project_id=row["project_id"],
-                        date=row["date"],
-                        stars=row["stars"],
-                        forks=row["forks"],
-                        open_issues=row["open_issues"],
-                        contributors=row["contributors"],
-                    )
-                )
-                continue
-
-            existing.stars = row["stars"]
-            existing.forks = row["forks"]
-            existing.open_issues = row["open_issues"]
-            existing.contributors = row["contributors"]
+        db.execute(statement)
 
     @staticmethod
     def _sync_project_rollup(db: Any, row: dict[str, Any]) -> None:

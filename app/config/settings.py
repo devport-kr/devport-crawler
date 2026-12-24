@@ -8,8 +8,6 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
 
     # Application
-    APP_NAME: str = "DevPort Crawler"
-    APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
 
     # Database
@@ -17,9 +15,7 @@ class Settings(BaseSettings):
 
     # LLM API for summarization (OpenAI)
     OPENAI_API_KEY: Optional[str] = None
-    # gpt-5-nano shuts down 2026-12-11. gpt-6-luna is the same price tier
-    # ($0.10/$0.50 per 1M tokens) one generation newer. For higher translation
-    # quality set LLM_MODEL=gpt-6.1-sol (~20x output cost).
+    # For higher translation quality set LLM_MODEL=gpt-6.1-sol (~20x output cost).
     LLM_MODEL: str = "gpt-6-luna"  # Korean translation (long-form markdown)
     LLM_TRIAGE_MODEL: str = "gpt-6-luna"  # Classification / content check / title (JSON)
     LLM_REASONING_EFFORT: str = "low"
@@ -31,67 +27,24 @@ class Settings(BaseSettings):
     # GitHub API
     GITHUB_TOKEN: Optional[str] = None
 
-    # Global project limits
-    PORT_PROJECT_GLOBAL_TARGET: int = 1000
-
-    PORT_CANDIDATE_WEIGHT_RELEVANCE: float = 0.5
-    PORT_CANDIDATE_WEIGHT_STARS: float = 0.3
-    PORT_CANDIDATE_WEIGHT_ACTIVITY: float = 0.2
-    PORT_CANDIDATE_DIVERSITY_SOFT_CAP: int = 3
-    PORT_CANDIDATE_MIN_STARS: int = 50000
-
-    # Port-domain practical full-history caps
-    PORT_BACKFILL_FULL_HISTORY: bool = True
-    PORT_BACKFILL_MAX_STARGAZER_PAGES: int = 300
-    PORT_BACKFILL_MAX_RELEASE_PAGES: int = 50
-    PORT_BACKFILL_MAX_TAG_PAGES: int = 50
-    PORT_BACKFILL_CHANGELOG_MAX_CHARS: int = 120000
-    PORT_METRICS_HISTORY_DAYS_CAP: int = 730
-
-    # Port-domain stage cadence controls
-    PORT_PROJECT_SYNC_HOURS: int = 24
-    PORT_EVENT_SYNC_HOURS: int = 24
-    PORT_METRICS_SYNC_HOURS: int = 24
-    PORT_STAR_HISTORY_SYNC_HOURS: int = 24
-
     # Port-domain GitHub client resilience controls
     PORT_GITHUB_TIMEOUT_SECONDS: float = 30.0
     PORT_GITHUB_MAX_RETRIES: int = 3
     PORT_GITHUB_BACKOFF_BASE_SECONDS: float = 1.0
     PORT_GITHUB_BACKOFF_MAX_SECONDS: float = 16.0
     PORT_GITHUB_RATE_LIMIT_BUFFER_SECONDS: int = 2
-    PORT_GITHUB_CONCURRENCY: int = 4
-
-    # Port-domain summarization retry policy
-    PORT_SUMMARY_MAX_ATTEMPTS: int = 5
-    PORT_SUMMARY_BACKOFF_BASE_SECONDS: float = 2.0
-    PORT_SUMMARY_BACKOFF_MAX_SECONDS: float = 30.0
-    PORT_SUMMARY_TIMEOUT_SECONDS: int = 45
-
-    # Artificial Analysis API (for LLM rankings)
-    ARTIFICIAL_ANALYSIS_API_KEY: Optional[str] = None
-
-    # LLM Media Benchmarks (Artificial Analysis)
-    # Uses the same API key; kept for clarity and future overrides
-    ARTIFICIAL_ANALYSIS_MEDIA_API_KEY: Optional[str] = None
 
     # Crawling settings
-    CRAWL_DELAY_SECONDS: int = 2
-    MAX_CONCURRENT_REQUESTS: int = 5
     USER_AGENT: str = "DevPortCrawler/1.0 (+https://devport.kr)"
-
-    # Deduplication
-    TITLE_SIMILARITY_THRESHOLD: float = 0.9
 
     # Scoring
     GITHUB_SOURCE_WEIGHT: float = 2.0
     BLOG_SOURCE_WEIGHT: float = 1.0
-    TIME_DECAY_DAYS: int = 7
 
     # Scoring - Time Decay (Exponential Decay System)
     SCORE_PLATEAU_DAYS: int = 2  # Days before score decay starts (fresh content plateau)
-    SCORE_HALF_LIFE_DAYS: float = 4.0  # Exponential decay rate (days for score to halve)
-    SCORE_MAX_AGE_DAYS: int = 14  # Articles older than this get zero score (hard cutoff)
+    SCORE_HALF_LIFE_DAYS: float = 4.0  # Decay time constant: score falls to 1/e (~37%) per this many days
+    SCORE_MAX_AGE_DAYS: int = 14  # Articles older than this drop to the minimum score (hard cutoff)
 
     # Filtering
     MIN_REACTIONS_DEVTO: int = 10
@@ -120,17 +73,11 @@ class Settings(BaseSettings):
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/141.0.0.0 Safari/537.36"
     )
-    # Sequential page opens — required when using --single-process Chromium.
-    # Multi-target CDP requests under single-process race and fail.
-    PLAYWRIGHT_CONCURRENCY: int = 1
 
     # Crawler HTTP retry policy
     CRAWLER_HTTP_MAX_RETRIES: int = 3
     CRAWLER_HTTP_BACKOFF_BASE_SECONDS: float = 1.0
     CRAWLER_HTTP_BACKOFF_MAX_SECONDS: float = 10.0
-
-    # Discord webhook for failed content fetch notifications
-    DISCORD_WEBHOOK_URL: Optional[str] = None
 
     # API webhook handoff for crawler completion signals
     CRAWLER_WEBHOOK_URL: Optional[str] = None

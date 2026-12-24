@@ -16,6 +16,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -25,6 +26,7 @@ import trafilatura
 from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 from readability import Document
+from trafilatura.deduplication import LRU_TEST
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +45,7 @@ BROWSER_HEADERS = {
 # Markdown normalization
 # --------------------------------------------------------------------------- #
 
-_FENCED_BLOCK_RE = re.compile(r"(^|\n)[ \t]{0,3}(```|~~~)[^\n]*\n.*?\n[ \t]{0,3}\2[ \t]*(?=\n|$)", re.S)
+_FENCED_BLOCK_RE = re.compile(r"(^|\n)[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]{0,3}\2[ \t]*(?=\n|$)", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 # Zero-width / bidi-control / soft-hyphen characters. Some sites pad text with
 # thousands of these (watermarking); they only burn tokens and confuse models.
@@ -57,6 +59,15 @@ _HTML_BLOCK_DROP_RE = re.compile(r"<(picture|video|audio|iframe|svg|script|style
 _HTML_BR_RE = re.compile(r"<br\s*/?>", re.I)
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(\s[^<>]*)?/?>")
 
+# Bylines standing alone near the top: "December 10, 2026", "Published on 2026-12-10", "8 min read"
+_DATELINE_RE = re.compile(
+    r"(?:(?:published|posted|updated|last updated)(?: on)?:?\s*)?"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4}"
+    r"|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{4}|\d{4}-\d{2}-\d{2})"
+    r"|\d+ min(?:ute)?s? read",
+    re.I,
+)
+
 # Lines that are UI chrome when they appear on their own (never inside code).
 _UI_LINES = frozenset(
     {
@@ -67,7 +78,8 @@ _UI_LINES = frozenset(
         "links", "prev story", "next story", "previous post", "next post", "previous article", "next article",
         "credit", "related", "related posts", "related articles", "more from", "follow", "facebook",
         "twitter", "linkedin", "reddit", "hacker news", "comments", "view comments", "show comments",
-        "loading...", "loading", "close", "×",
+        "loading...", "loading", "close", "×", "↑", "copy", "copied", "copied!", "copy code", "summary", "thinking",
+        "on this page", "table of contents", "contents",
     }
 )
 
@@ -158,6 +170,13 @@ def normalize_markdown(md: str, *, keep_images: bool = False) -> str:
     md = re.sub(r"[ \t]+\n", "\n", md)
     md = re.sub(r"\n{3,}", "\n\n", md)
     return md.strip()
+
+
+def drop_leading_dateline(md: str) -> str:
+    """Remove date / reading-time lines among the first few blocks."""
+    blocks = md.split("\n\n")
+    head = [b for b in blocks[:4] if not _DATELINE_RE.fullmatch(b.strip(" *_\n"))]
+    return "\n\n".join(head + blocks[4:])
 
 
 # --------------------------------------------------------------------------- #
@@ -370,6 +389,85 @@ def _to_markdown(fragment) -> str:
     ).convert_soup(fragment)
 
 
+# Code blocks are swapped for one-word paragraphs before extraction and restored
+# afterwards. Extractors score code as boilerplate (few sentences, wrapper divs
+# with copy buttons), so tutorials came out as "the code below ..." without code,
+# or with it flattened into prose.
+_CODE_TOKEN_RE = re.compile(r"[ \t]*XCODEBLOCK(\d+)X[ \t]*")
+_LINE_NUMBER_SELECTOR = (
+    ".line-number, .line-numbers, .line-numbers-rows, .lineno, .linenos, .gutter, .lnt, [data-line-number]:empty"
+)
+
+
+def _code_text(el) -> str:
+    """Source text of a <pre>/<code> element, one line per rendered line."""
+    for br in el.find_all("br"):
+        br.replace_with("\n")
+    text = el.get_text()
+    if "\n" not in text.strip():
+        # Some highlighters render each line as its own block element
+        lines = el.select(".line, .cl, .token-line, .cm-line, .view-line") or el.find_all("div")
+        lines = [line for line in lines if not line.find_parent(lambda t: t in lines)]
+        if len(lines) > 1:
+            text = "\n".join(line.get_text() for line in lines)
+    lines = [line.rstrip() for line in text.replace("\u00a0", " ").expandtabs(4).split("\n")]
+    return "\n".join(lines).strip("\n")
+
+
+def _protect_code(html: str) -> tuple[str, list[str]]:
+    """Replace code blocks in ``html`` with tokens. Returns (html, fenced code blocks)."""
+    soup = BeautifulSoup(html, "lxml")
+    blocks: list[str] = []
+    page_chars = len(soup.get_text(" ", strip=True)) or 1
+
+    candidates = soup.find_all("pre")
+    candidates += [c for c in soup.find_all("code") if "\n" in c.get_text().strip() and not c.find_parent("pre")]
+    for el in candidates:
+        if el.decomposed or el.find_parent("pre"):
+            continue
+        language = _code_language(el) or (_code_language(el.parent) if el.parent else None) or ""
+        for gutter in el.select(_LINE_NUMBER_SELECTOR):
+            gutter.decompose()
+        code = _code_text(el)
+        if not code.strip() or re.fullmatch(r"[\d\s]+", code):  # line-number column
+            if el.find_parent("table"):
+                el.decompose()
+            continue
+        if len(code) > 0.6 * page_chars:
+            continue  # a plain-text page wrapped in <pre>, not a code sample
+
+        # Replace the widget around the code too (figure, copy button, file name
+        # tab), as long as it holds nothing else of substance.
+        target = el
+        own_chars = len(el.get_text(strip=True))
+        while (
+            target.parent is not None
+            and target.parent.name in ("div", "figure", "td", "tr", "tbody", "table", "span", "section")
+            and len(target.parent.get_text(strip=True)) <= own_chars + 40
+            and len(target.parent.find_all("pre")) <= 1
+            and "XCODEBLOCK" not in target.parent.get_text()
+        ):
+            target = target.parent
+        fence = "```"
+        while fence in code:
+            fence += "`"
+        token = soup.new_tag("p")
+        token.string = f"XCODEBLOCK{len(blocks)}X"
+        blocks.append(f"{fence}{language}\n{code}\n{fence}")
+        # Extractors discard <figure> content, so the token must sit outside of it
+        figures = target.find_parents("figure")
+        if figures:
+            figures[-1].insert_before(token)
+            target.decompose()
+        else:
+            target.replace_with(token)
+    return str(soup), blocks
+
+
+def _restore_code(md: str, blocks: list[str]) -> str:
+    return _CODE_TOKEN_RE.sub(lambda m: f"\n\n{blocks[int(m.group(1))]}\n\n", md) if blocks else md
+
+
 def _strip_boilerplate(root) -> None:
     """Remove chrome from a content subtree, never a block holding most of its text."""
     for tag in root.find_all(_DROP_TAGS):
@@ -397,7 +495,19 @@ def html_fragment_to_markdown(html: str) -> str:
     return normalize_markdown(_to_markdown(soup))
 
 
+# trafilatura's dedup cache is process-global, and pages are extracted in threads
+_TRAFILATURA_LOCK = threading.Lock()
+
+
 def _trafilatura(html: str, url: str, favor_recall: bool) -> str:
+    with _TRAFILATURA_LOCK:
+        # Otherwise text seen by an earlier call (the other pass over this same
+        # page, or a previous article) counts as duplicate and is dropped.
+        LRU_TEST.clear()
+        return _run_trafilatura(html, url, favor_recall)
+
+
+def _run_trafilatura(html: str, url: str, favor_recall: bool) -> str:
     try:
         return trafilatura.extract(
             html,
@@ -466,13 +576,18 @@ def extract_main_content(html: str, url: str) -> tuple[str, str]:
     if not html:
         return "", "none"
 
-    primary = normalize_markdown(_trafilatura(html, url, favor_recall=True))
-    precise = normalize_markdown(_trafilatura(html, url, favor_recall=False))
+    html, code_blocks = _protect_code(html)
+
+    def _finish(md: str) -> str:
+        return normalize_markdown(_restore_code(md, code_blocks))
+
+    primary = _finish(_trafilatura(html, url, favor_recall=True))
+    precise = _finish(_trafilatura(html, url, favor_recall=False))
     if prose_chars(precise) > prose_chars(primary) * 1.3:
         primary = precise
 
-    readable = normalize_markdown(_readability(html, url))
-    container = normalize_markdown(_main_container(html))
+    readable = _finish(_readability(html, url))
+    container = _finish(_main_container(html))
 
     p_score, r_score, c_score = prose_chars(primary), prose_chars(readable), prose_chars(container)
     best, method = primary, "trafilatura"

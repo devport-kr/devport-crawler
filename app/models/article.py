@@ -1,7 +1,6 @@
 """Article model matching DevPort API schema"""
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, Enum as SQLEnum
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy import Column, Integer, String, Text, DateTime
 from datetime import datetime
 import enum
 
@@ -54,7 +53,7 @@ class Article(Base):
 
     # Core fields
     item_type = Column(String(20), nullable=False)  # VARCHAR in DB, not enum
-    source = Column(String(20), nullable=False, index=True)  # VARCHAR in DB, not enum
+    source = Column(String(100), nullable=False, index=True)  # VARCHAR in DB, not enum
     category = Column(String(20), nullable=False, index=True)  # VARCHAR in DB, not enum
 
     # Content fields

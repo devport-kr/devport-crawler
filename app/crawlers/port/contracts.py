@@ -49,11 +49,7 @@ class FetchResult(Generic[T]):
 RepoPayload = dict[str, Any]
 ReleasePayload = list[dict[str, Any]]
 TagPayload = list[dict[str, Any]]
-StargazerPayload = list[dict[str, Any]]
-ContentPayload = str
 
 RepoContract = FetchResult[RepoPayload]
 ReleaseContract = FetchResult[ReleasePayload]
 TagContract = FetchResult[TagPayload]
-StargazerContract = FetchResult[StargazerPayload]
-ContentContract = FetchResult[ContentPayload]

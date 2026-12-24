@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import re
 import time
@@ -14,12 +13,10 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt,
 
 from app.config.settings import settings
 from app.crawlers.port.contracts import (
-    ContentContract,
     FetchResult,
     FetchState,
     ReleaseContract,
     RepoContract,
-    StargazerContract,
     TagContract,
 )
 
@@ -101,8 +98,17 @@ def _redact_text(raw: str) -> str:
     return redacted
 
 
-class _RateLimitRetryableError(Exception):
-    """Retryable rate-limit signal for tenacity."""
+# Waiting longer than this for a rate-limit reset would outlive the Lambda.
+_MAX_RATE_LIMIT_WAIT_SECONDS = 60.0
+_TRANSIENT_STATUS_CODES = frozenset({500, 502, 503, 504})
+
+
+class _RetryableError(Exception):
+    """Transient failure signal for tenacity (rate limit or server error)."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class GitHubPortClient:
@@ -111,7 +117,6 @@ class GitHubPortClient:
     BASE_URL = "https://api.github.com"
     API_VERSION = "2022-11-28"
     ACCEPT_JSON = "application/vnd.github+json"
-    ACCEPT_STARGAZERS = "application/vnd.github.star+json"
 
     def __init__(
         self,
@@ -151,59 +156,6 @@ class GitHubPortClient:
         path = f"/repos/{owner}/{repo}"
         return await self._fetch_json_contract(path, etag=etag)
 
-    async def search_repositories(
-        self,
-        query: str,
-        *,
-        page: int = 1,
-        per_page: int = 50,
-        sort: str = "stars",
-        order: str = "desc",
-        etag: Optional[str] = None,
-    ) -> FetchResult[list[dict[str, Any]]]:
-        """Search GitHub repositories using query syntax.
-
-        Returns the `items` payload from `/search/repositories` as a typed contract.
-        """
-
-        response = await self._request(
-            "/search/repositories",
-            params={
-                "q": query,
-                "page": page,
-                "per_page": per_page,
-                "sort": sort,
-                "order": order,
-            },
-            etag=etag,
-            accept=self.ACCEPT_JSON,
-        )
-        if response.state != FetchState.OK:
-            return FetchResult(
-                state=response.state,
-                data=None,
-                etag=response.etag,
-                status_code=response.status_code,
-                error=response.error,
-            )
-
-        payload = response.data if isinstance(response.data, dict) else {}
-        items = payload.get("items") if isinstance(payload.get("items"), list) else []
-        if not items:
-            return FetchResult(
-                state=FetchState.EMPTY,
-                data=[],
-                etag=response.etag,
-                status_code=response.status_code,
-            )
-
-        return FetchResult(
-            state=FetchState.OK,
-            data=items,
-            etag=response.etag,
-            status_code=response.status_code,
-        )
-
     async def list_releases(
         self,
         owner: str,
@@ -226,62 +178,8 @@ class GitHubPortClient:
         path = f"/repos/{owner}/{repo}/tags"
         return await self._fetch_json_contract(path, params={"per_page": per_page}, etag=etag)
 
-    async def list_stargazers(
-        self,
-        owner: str,
-        repo: str,
-        *,
-        page: int = 1,
-        per_page: int = 100,
-        etag: Optional[str] = None,
-    ) -> StargazerContract:
-        path = f"/repos/{owner}/{repo}/stargazers"
-        return await self._fetch_json_contract(
-            path,
-            params={"page": page, "per_page": per_page},
-            etag=etag,
-            accept=self.ACCEPT_STARGAZERS,
-        )
-
-    async def get_content(self, owner: str, repo: str, path: str, etag: Optional[str] = None) -> ContentContract:
-        response = await self._request(
-            f"/repos/{owner}/{repo}/contents/{path}",
-            etag=etag,
-            accept=self.ACCEPT_JSON,
-        )
-        if response.state != FetchState.OK:
-            return FetchResult(
-                state=response.state,
-                data=None,
-                etag=response.etag,
-                status_code=response.status_code,
-                error=response.error,
-            )
-
-        payload = response.data if isinstance(response.data, dict) else {}
-        encoded = payload.get("content") if isinstance(payload.get("content"), str) else ""
-        encoding = payload.get("encoding") if isinstance(payload.get("encoding"), str) else ""
-
-        if not encoded:
-            return FetchResult(state=FetchState.EMPTY, data="", etag=response.etag, status_code=response.status_code)
-
-        if encoding == "base64":
-            try:
-                decoded = base64.b64decode(encoded).decode("utf-8", errors="replace")
-            except Exception as exc:
-                return FetchResult(
-                    state=FetchState.FAILED,
-                    error=f"Failed to decode base64 content: {exc}",
-                    etag=response.etag,
-                    status_code=response.status_code,
-                )
-        else:
-            decoded = encoded
-
-        if not decoded.strip():
-            return FetchResult(state=FetchState.EMPTY, data=decoded, etag=response.etag, status_code=response.status_code)
-
-        return FetchResult(state=FetchState.OK, data=decoded, etag=response.etag, status_code=response.status_code)
+    async def get_commit(self, owner: str, repo: str, sha: str) -> FetchResult[dict[str, Any]]:
+        return await self._fetch_json_contract(f"/repos/{owner}/{repo}/commits/{sha}")
 
     async def _fetch_json_contract(
         self,
@@ -329,7 +227,7 @@ class GitHubPortClient:
             async for attempt in AsyncRetrying(
                 stop=stop_after_attempt(self._max_retries),
                 wait=wait_exponential(multiplier=self._backoff_base_seconds, max=self._backoff_max_seconds),
-                retry=retry_if_exception_type(_RateLimitRetryableError),
+                retry=retry_if_exception_type((_RetryableError, httpx.TransportError)),
                 reraise=True,
             ):
                 with attempt:
@@ -343,22 +241,27 @@ class GitHubPortClient:
                             status_code=response.status_code,
                         )
 
-                    if response.status_code in (403, 429):
+                    if self._is_rate_limited(response):
                         wait_seconds = self._compute_rate_limit_wait(response.headers)
                         logger.warning(
-                            "GitHub API rate limit encountered",
-                            extra=sanitize_log_extra(
-                                path=path,
-                                params=params,
+                            "GitHub API rate limit on %s (HTTP %s), reset in %.0fs",
+                            path, response.status_code, wait_seconds,
+                        )
+                        if wait_seconds > _MAX_RATE_LIMIT_WAIT_SECONDS:
+                            return FetchResult(
+                                state=FetchState.FAILED,
+                                error=f"GitHub rate limit exhausted, resets in {wait_seconds:.0f}s",
+                                etag=etag,
                                 status_code=response.status_code,
-                                retry_after_seconds=wait_seconds,
-                            ),
-                        )
-                        if wait_seconds > 0:
+                            )
+                        if attempt.retry_state.attempt_number < self._max_retries:
                             await asyncio.sleep(wait_seconds)
-                        raise _RateLimitRetryableError(
-                            f"GitHub rate limit encountered ({response.status_code})"
+                        raise _RetryableError(
+                            f"GitHub rate limit encountered ({response.status_code})", response.status_code
                         )
+
+                    if response.status_code in _TRANSIENT_STATUS_CODES:
+                        raise _RetryableError(f"GitHub returned HTTP {response.status_code}", response.status_code)
 
                     response.raise_for_status()
                     return FetchResult(
@@ -367,33 +270,13 @@ class GitHubPortClient:
                         etag=response.headers.get("etag", etag),
                         status_code=response.status_code,
                     )
-        except _RateLimitRetryableError as exc:
-            logger.warning(
-                "GitHub request failed after rate-limit retries",
-                extra=sanitize_log_extra(path=path, params=params, error=str(exc), status_code=429),
+        except (_RetryableError, httpx.HTTPError) as exc:
+            status_code = getattr(exc, "status_code", None) or getattr(
+                getattr(exc, "response", None), "status_code", None
             )
-            return FetchResult(
-                state=FetchState.FAILED,
-                error=str(exc),
-                etag=etag,
-                status_code=429,
-            )
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "GitHub request failed",
-                extra=sanitize_log_extra(
-                    path=path,
-                    params=params,
-                    error=str(exc),
-                    status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                ),
-            )
-            return FetchResult(
-                state=FetchState.FAILED,
-                error=str(exc),
-                etag=etag,
-                status_code=getattr(getattr(exc, "response", None), "status_code", None),
-            )
+            error = sanitize_for_log(str(exc) or type(exc).__name__)
+            logger.warning("GitHub request failed: %s: %s", path, error)
+            return FetchResult(state=FetchState.FAILED, error=error, etag=etag, status_code=status_code)
 
         return FetchResult(state=FetchState.FAILED, error="Unknown GitHub request failure", etag=etag)
 
@@ -414,6 +297,7 @@ class GitHubPortClient:
             headers=headers,
             timeout=self._timeout_seconds,
             transport=self._transport,
+            follow_redirects=True,  # renamed/transferred repos answer 301
         )
         return self._client
 
@@ -424,6 +308,17 @@ class GitHubPortClient:
         if accept:
             headers["Accept"] = accept
         return headers
+
+    @staticmethod
+    def _is_rate_limited(response: httpx.Response) -> bool:
+        """429, or a 403 that says so; a plain 403 (blocked repo, no access) is permanent."""
+        if response.status_code == 429:
+            return True
+        return response.status_code == 403 and (
+            "retry-after" in response.headers
+            or response.headers.get("x-ratelimit-remaining") == "0"
+            or "rate limit" in response.text.lower()
+        )
 
     def _compute_rate_limit_wait(self, headers: httpx.Headers) -> float:
         retry_after = headers.get("retry-after")
